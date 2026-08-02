@@ -14,6 +14,8 @@ except ImportError:
 
 load_dotenv()
 
+from functools import lru_cache
+
 # Allow OAuth over HTTP for local development
 os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
 
@@ -647,6 +649,18 @@ def _get_space_popularity(centre):
     return 5
 
 
+@lru_cache(maxsize=1024)
+def _phrase_re(phrase):
+    """Word-boundary regex for an amenity phrase. \\b is only applied where the
+    phrase actually starts/ends with a word character (so '24/7' still matches)."""
+    esc = re.escape(phrase)
+    prefix = r'\b' if phrase[:1].isalnum() else ''
+    # Allow a plural suffix: sheets say 'Phone Booths' / 'Lifts' / 'Lockers'
+    # while the map stores the singular phrase.
+    suffix = r'(?:e?s)?\b' if phrase[-1:].isalnum() else ''
+    return re.compile(prefix + esc + suffix, re.I)
+
+
 def detect_amenities_from_text(text):
     """Map free text (from a sheet header, website page, etc.) to CHILD amenity slugs.
     Liberal: one phrase can add multiple slugs.
@@ -654,7 +668,9 @@ def detect_amenities_from_text(text):
     lower = text.lower()
     found = set()
     for phrase, slugs in AMENITY_TEXT_MAP:
-        if phrase in lower:
+        # Word-boundary match, not naked substring: 'bus' was matching inside
+        # 'Business Rates Included', adding a bus-stop amenity that isn't there.
+        if _phrase_re(phrase).search(lower):
             for slug in slugs:
                 if (slug in VALID_CHILD_SLUGS
                         and slug not in PARENT_SLUGS
@@ -1724,6 +1740,111 @@ def _parse_workspace_crm(all_rows, header_idx, provider_name, override_brand_slu
         })
     return centres, None
 
+def _decode_csv_bytes(file_bytes):
+    """Decode uploaded CSV bytes. Excel on Windows saves as cp1252, so '£' is the
+    single byte 0xA3 — decoding that as UTF-8 with errors='replace' turned every
+    '£480/month' into '\ufffd480/month'. Try encodings in order of likelihood."""
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return file_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return file_bytes.decode("utf-8", errors="replace")
+
+
+# ── Price column matching ────────────────────────────────────────────────────
+# Ordered by preference: an explicit per-desk column beats a total-cost column.
+_PER_DESK_COL_RE = re.compile(
+    r'(price[_\s-]*per[_\s-]*(month|desk|seat)|desk[_\s-]*(price|rate)|'
+    r'rate[_\s-]*per[_\s-]*desk|per[_\s-]*desk|per[_\s-]*seat|'
+    r'price[_\s-]*pcm|monthly[_\s-]*(price|rate)|pricepermonth)', re.I)
+_TOTAL_COL_RE = re.compile(
+    r'(min[_\s-]*cost|report[_\s-]*pricing|cost[_\s-]*pcm|total[_\s-]*(cost|pcm)|'
+    r'monthly[_\s-]*cost|list[_\s-]*price|office[_\s-]*cost|ask|rent|^price$|'
+    r'price$|amount)', re.I)
+_PRICE_COL_SKIP_RE = re.compile(
+    r'(per[_\s-]*hour|hourly|day[_\s-]*pass|daily|deposit|vat|currency|'
+    r'discount|rack|meeting|event|virtual)', re.I)
+
+
+def _find_price_in_row(keys_lower):
+    """Return (value_string, is_per_desk) for the best price-looking column in a row.
+    The old code only checked three hardcoded names (min_cost / report pricing /
+    price), so kitt-schema sheets with 'price_per_month' — and WeWork sheets with
+    'Desk Price' — always fell through to 0."""
+    per_desk, total = None, None
+    for key, val in keys_lower.items():
+        if not key or val in (None, ""):
+            continue
+        if _PRICE_COL_SKIP_RE.search(key):
+            continue
+        if not str(val).strip():
+            continue
+        if _PER_DESK_COL_RE.search(key):
+            if per_desk is None:
+                per_desk = str(val)
+        elif _TOTAL_COL_RE.search(key):
+            if total is None:
+                total = str(val)
+    if per_desk is not None:
+        return per_desk, True
+    if total is not None:
+        return total, False
+    return "0", False
+
+
+# ── Amenity / facilities column extraction ───────────────────────────────────
+_AMENITY_COL_RE = re.compile(
+    r'(facilit|amenit|feature|inclusion|included|perk|highlight|services)', re.I)
+_TEXT_AMENITY_COL_RE = re.compile(r'(about|description|overview|summary|notes)', re.I)
+_BOOL_TRUE = ("true", "1", "yes", "y", "x", "✓", "✔")
+
+
+def _amenity_text_from_row(keys_lower):
+    """Pull amenity phrases out of a row's cells.
+
+    Handles the three shapes real sheets use:
+      1. JSON array in one cell — '["Meeting Rooms", "Bike Storage", ...]'
+      2. Delimited text        — 'Meeting rooms, bike storage, showers'
+      3. Free prose            — an 'about'/'description' column
+    The old code handled NONE of these: it only mapped a column HEADER to a slug
+    when that column's VALUE was a boolean marker, so any sheet listing amenities
+    as text returned the four baseline slugs and nothing else.
+    """
+    chunks = []
+    for key, val in keys_lower.items():
+        if not key or val in (None, ""):
+            continue
+        val_str = str(val).strip()
+        if not val_str:
+            continue
+        if _AMENITY_COL_RE.search(key):
+            parsed = None
+            if val_str.startswith("["):
+                try:
+                    data = json.loads(val_str)
+                    if isinstance(data, list):
+                        parsed = [str(x) for x in data if isinstance(x, (str, int, float))]
+                except Exception:
+                    parsed = None
+            if parsed is None:
+                parsed = [p for p in re.split(r'[,;|\n•·/]+', val_str) if p.strip()]
+            chunks.extend(parsed)
+        elif _TEXT_AMENITY_COL_RE.search(key) and len(val_str) > 20:
+            chunks.append(val_str)
+    return " . ".join(chunks)
+
+
+def _extract_row_amenities(keys_lower):
+    """Boolean-flagged columns (Regus style) PLUS free-text/JSON facilities columns."""
+    slugs = set(_extract_regus_amenities(keys_lower))
+    text = _amenity_text_from_row(keys_lower)
+    if text:
+        slugs.update(detect_amenities_from_text(text))
+    slugs &= VALID_CHILD_SLUGS
+    return [slug for slug, _ in APPROVED_AMENITIES if slug in slugs]
+
+
 def parse_csv_to_centres(csv_text, provider_name="provider", override_brand_slug=""):
     import csv, io as _io
     reader = csv.reader(_io.StringIO(csv_text))
@@ -1752,11 +1873,19 @@ def parse_csv_to_centres(csv_text, provider_name="provider", override_brand_slug
                  _find_header_row(all_rows, {"Building"}) or \
                  _find_header_row(all_rows, {"Name"}) or 0
     headers = [str(c).strip() if c else f"col{i}" for i, c in enumerate(all_rows[header_idx])]
-    reader2 = csv.DictReader(_io.StringIO("\n".join(
-        ",".join(f'"{str(c) if c else ""}"' for c in row)
-        for row in all_rows[header_idx:]
-    )))
-    rows = list(reader2)
+    # Build dicts DIRECTLY from the already-parsed rows. The previous version
+    # re-serialised each row back into CSV text by wrapping every cell in quotes
+    # without escaping inner quotes — so a JSON cell like
+    # '["24/7 Access", "Furnished"]' was split across columns and arrived as
+    # '[24/7 Access"'. That silently destroyed the facilities column.
+    rows = []
+    for raw_row in all_rows[header_idx + 1:]:
+        if not any(str(c).strip() for c in raw_row if c is not None):
+            continue
+        row = {}
+        for i, h in enumerate(headers):
+            row[h] = str(raw_row[i]).strip() if i < len(raw_row) and raw_row[i] is not None else ""
+        rows.append(row)
     if not rows:
         return [], "CSV has no data rows after header"
 
@@ -1788,7 +1917,7 @@ def parse_csv_to_centres(csv_text, provider_name="provider", override_brand_slug
         address = (keys_lower.get("street_address") or keys_lower.get("address") or "").strip()
         lat_raw = keys_lower.get("latitude") or keys_lower.get("lat") or ""
         lng_raw = keys_lower.get("longitude") or keys_lower.get("lng") or ""
-        price_raw = keys_lower.get("min_cost") or keys_lower.get("report pricing") or keys_lower.get("price") or "0"
+        price_raw, price_is_per_desk = _find_price_in_row(keys_lower)
         about = (keys_lower.get("about") or keys_lower.get("description") or "").strip()
 
         # Desk count: support "30-40" range → average
@@ -1803,8 +1932,9 @@ def parse_csv_to_centres(csv_text, provider_name="provider", override_brand_slug
             lat = lng = None
 
         total_price = _parse_price(price_raw)
-        # If price looks like a total (not per-desk) and desk count is available, compute per-desk
-        if total_price and avg_desks and avg_desks > 1:
+        # Only divide when the column is a TOTAL. Dividing an already-per-desk
+        # column (e.g. 'price_per_month' = £480) by the desk count understated it.
+        if total_price and not price_is_per_desk and avg_desks and avg_desks > 1:
             price = round(total_price / avg_desks)
         else:
             price = total_price
@@ -1812,7 +1942,7 @@ def parse_csv_to_centres(csv_text, provider_name="provider", override_brand_slug
         if price and price < 50:
             price = 0
 
-        amenities = _extract_regus_amenities(keys_lower)
+        amenities = _extract_row_amenities(keys_lower)
 
         if is_iwg:
             building_name, brand_slug = detect_brand(name)
@@ -4000,7 +4130,7 @@ def api_parse():
             return jsonify({"error": "No file uploaded"}), 400
         file_bytes = f.read()
         if f.filename.lower().endswith(".csv"):
-            csv_text = file_bytes.decode("utf-8", errors="replace")
+            csv_text = _decode_csv_bytes(file_bytes)
         else:
             xlsx_bytes = file_bytes
 
