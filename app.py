@@ -2752,142 +2752,337 @@ def is_listing_url(url):
     return bool(_LISTING_URL_RE.search(url))
 
 
-def scrape_single_space(url, auth=None):
-    """
-    Scrape a single workspace detail page and return one centre dict.
-    Returns (centre_dict, error_string). centre_dict has name/address/price/image_urls/image_download_urls.
-    Tries requests first (fast), falls back to Playwright only if the page needs JS rendering.
-    """
-    from urllib.parse import urljoin
-    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
-    req_auth = (auth["username"], auth.get("password", "")) if auth and auth.get("username") else None
-    html = None
+# ── Embedded-JSON extraction helpers ─────────────────────────────────────────
+# IMPORTANT: these must run BEFORE <script> tags are decomposed. Modern
+# workspace sites (Next.js / Nuxt / Gatsby) put price + amenity data inside
+# script JSON, not in visible HTML — decomposing scripts first was the reason
+# price/amenities never scraped.
 
-    # ── Step 1: try plain requests first (fast, ~2–5s) ────────────────────────
-    try:
-        r = requests.get(url, timeout=20, headers=headers, auth=req_auth)
-        if r.status_code == 401:
-            return None, "__needs_auth__"
-        if r.status_code == 200:
-            html = r.text
-    except Exception:
-        pass
-
-    # ── Step 2: if page looks empty / JS-only, try Playwright ─────────────────
-    needs_js = not html or len(html) < 2000 or (
-        html and "<body" in html and html.count("<img") == 0 and "react" in html.lower()
-    )
-    if needs_js:
+def _iter_jsonld_objects(soup):
+    """Yield every dict found in application/ld+json scripts (flattens lists and @graph)."""
+    out = []
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw = script.string or script.get_text() or ""
+        if not raw.strip():
+            continue
         try:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
-                ctx_opts = {}
-                if auth and auth.get("username"):
-                    ctx_opts["http_credentials"] = {"username": auth["username"], "password": auth.get("password", "")}
-                context = browser.new_context(user_agent=headers["User-Agent"], **ctx_opts)
-                pw_page = context.new_page()
-                # domcontentloaded is much faster than networkidle
-                pw_page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                pw_page.wait_for_timeout(800)
-                html = pw_page.content()
-                browser.close()
+            data = json.loads(raw)
+        except Exception:
+            try:  # tolerate trailing commas
+                data = json.loads(re.sub(r',\s*([}\]])', r'\1', raw))
+            except Exception:
+                continue
+        stack = [data]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                out.append(node)
+                if isinstance(node.get("@graph"), list):
+                    stack.extend(node["@graph"])
+    return out
+
+
+def _jsonld_address(jsonld_objs):
+    for item in jsonld_objs:
+        addr_obj = item.get("address")
+        if isinstance(addr_obj, dict):
+            parts = [addr_obj.get("streetAddress", ""), addr_obj.get("addressLocality", ""),
+                     addr_obj.get("postalCode", "")]
+            candidate = ", ".join(p for p in parts if p)
+            if candidate:
+                return candidate
+        elif isinstance(addr_obj, str) and addr_obj.strip():
+            return addr_obj.strip()
+    return ""
+
+
+def _jsonld_prices(jsonld_objs):
+    """Candidate monthly prices from JSON-LD offers / priceSpecification."""
+    prices = []
+
+    def _add(val):
+        try:
+            v = float(str(val).replace(",", ""))
+        except (TypeError, ValueError):
+            return
+        if 50 < v < 50000:
+            prices.append(int(round(v)))
+
+    for item in jsonld_objs:
+        offers = item.get("offers")
+        if not offers:
+            continue
+        for off in (offers if isinstance(offers, list) else [offers]):
+            if not isinstance(off, dict):
+                continue
+            _add(off.get("price"))
+            _add(off.get("lowPrice"))
+            spec = off.get("priceSpecification")
+            for s in (spec if isinstance(spec, list) else ([spec] if spec else [])):
+                if isinstance(s, dict):
+                    _add(s.get("price"))
+                    _add(s.get("minPrice"))
+    return prices
+
+
+def _jsonld_amenity_text(jsonld_objs):
+    chunks = []
+    for item in jsonld_objs:
+        feats = item.get("amenityFeature")
+        if not feats:
+            continue
+        for f in (feats if isinstance(feats, list) else [feats]):
+            if isinstance(f, dict):
+                n = f.get("name") or f.get("value") or ""
+                if isinstance(n, str) and n:
+                    chunks.append(n)
+            elif isinstance(f, str):
+                chunks.append(f)
+    return " . ".join(chunks)
+
+
+_PRICE_KEY_RE = re.compile(r'(price|pricing|rate|cost|rent)', re.I)
+_PRICE_KEY_SKIP_RE = re.compile(
+    r'(hour|day|daily|meeting|event|virtual|deposit|vat|currency|id$|slug|url)', re.I)
+_AMENITY_KEY_RE = re.compile(r'(amenit|facilit|feature|perk|included|highlight)', re.I)
+_DESKY_KEY_RE = re.compile(r'(desk|seat|person|month|pcm)', re.I)
+
+
+def _extract_embedded_json(soup):
+    """Parse Next.js / Nuxt / generic JSON application state embedded in <script> tags."""
+    blobs = []
+    nxt = soup.find("script", id="__NEXT_DATA__")
+    if nxt:
+        raw = nxt.string or nxt.get_text() or ""
+        try:
+            blobs.append(json.loads(raw))
         except Exception:
             pass
+    for script in soup.find_all("script", type="application/json"):
+        raw = script.string or script.get_text() or ""
+        if len(raw) < 50:
+            continue
+        try:
+            blobs.append(json.loads(raw))
+        except Exception:
+            continue
+    for script in soup.find_all("script"):
+        raw = script.string or ""
+        if not raw or len(raw) > 2_000_000:
+            continue
+        m = re.search(r'(?:__NUXT__|__INITIAL_STATE__|__APOLLO_STATE__|__PRELOADED_STATE__)'
+                      r'\s*=\s*({.+})\s*(?:;\s*)?$', raw.strip(), re.S)
+        if m:
+            try:
+                blobs.append(json.loads(m.group(1)))
+            except Exception:
+                pass
+    return blobs
 
-    if not html:
-        return None, "Could not fetch page"
 
-    if _is_login_page(html) and not auth:
-        return None, "__needs_auth__"
+def _mine_json_for_pricing_and_amenities(blobs, max_nodes=30000):
+    """Walk embedded JSON. Returns (price_candidates, amenity_text).
+    price_candidates is a list of (value, is_desk_keyed) tuples."""
+    prices = []
+    amenity_chunks = []
+    stack = list(blobs)
+    seen = 0
+    while stack and seen < max_nodes:
+        node = stack.pop()
+        seen += 1
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                key = str(k)
+                if isinstance(v, (dict, list)):
+                    if _AMENITY_KEY_RE.search(key) and isinstance(v, list):
+                        for el in v:
+                            if isinstance(el, str) and 1 < len(el) < 200:
+                                amenity_chunks.append(el)
+                            elif isinstance(el, dict):
+                                n = el.get("name") or el.get("title") or el.get("label") or ""
+                                if isinstance(n, str) and n:
+                                    amenity_chunks.append(n)
+                    stack.append(v)
+                elif isinstance(v, str):
+                    if _AMENITY_KEY_RE.search(key) and 2 < len(v) < 200:
+                        amenity_chunks.append(v)
+                    elif _PRICE_KEY_RE.search(key) and not _PRICE_KEY_SKIP_RE.search(key):
+                        pv = _parse_price(v)
+                        if 50 < pv < 50000:
+                            prices.append((pv, bool(_DESKY_KEY_RE.search(key))))
+                elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                    if _PRICE_KEY_RE.search(key) and not _PRICE_KEY_SKIP_RE.search(key):
+                        if 50 < v < 50000:
+                            prices.append((int(v), bool(_DESKY_KEY_RE.search(key))))
+    return prices, " . ".join(amenity_chunks)
 
+
+def _collect_attribute_text(soup):
+    """Amenity icon lists often carry their labels only in alt/aria/title attributes."""
+    chunks = []
+    for el in soup.find_all(True):
+        for attr in ("alt", "aria-label", "title", "data-tooltip", "data-amenity", "data-label"):
+            v = el.get(attr)
+            if isinstance(v, str) and 2 < len(v) < 120:
+                chunks.append(v)
+        cls = el.get("class")
+        if cls:
+            joined = " ".join(cls)
+            if re.search(r'(amenit|facilit|wifi|meeting|kitchen|shower|bike|pet|coffee|barista|'
+                         r'roof|terrace|gym|lounge|parking|reception|mail|print)', joined, re.I):
+                chunks.append(joined.replace("-", " ").replace("_", " "))
+    return " . ".join(chunks)
+
+
+def _amenity_section_text(soup):
+    """Grab text under headings like 'Amenities' / 'Facilities' / 'What's included'."""
+    chunks = []
+    for heading in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
+        htext = heading.get_text(" ", strip=True)
+        if re.search(r"amenit|facilit|features|what'?s included|included in|on[- ]site", htext, re.I):
+            container = heading.find_parent(["section", "div", "article"]) or heading.parent
+            if container:
+                chunks.append(container.get_text(" . ", strip=True)[:3000])
+    return " . ".join(chunks)
+
+
+# Patterns that indicate a price is NOT for an office/desk
+_SKIP_PRICE_CTX = re.compile(
+    r'(hourly|per\s*hour|/\s*hr|hour\s*hire|meeting\s*room|event\s*space|'
+    r'virtual\s*office|virtual\s*address|fora\s*virtual|fora\s*roam|fora\s*owned|'
+    r'day\s*pass|hot\s*desk(?!\s*office)|flexi\s*desk|membership|all\s*access|'
+    r'per\s*day|daily|drop.?in|\broam\b|\bvirtual\b|deposit)', re.I
+)
+# Patterns that confirm a price IS for an office/desk
+_OFFICE_PRICE_CTX = re.compile(
+    r'(office|desk|workspace|cowork|private\s*suite|average\s*monthly|per\s*month|'
+    r'pcm|\bpm\b|/\s*mo(nth)?\b|monthly|from\s*£|starting\s*(at|from))', re.I
+)
+
+
+def _nearest_ctx_distance(pattern, before, after):
+    """Smallest character distance from the price to any pattern match in the
+    surrounding context. Returns None when the pattern doesn't appear."""
+    best = None
+    for m in pattern.finditer(before):
+        d = len(before) - m.end()
+        if best is None or d < best:
+            best = d
+    for m in pattern.finditer(after):
+        d = m.start()
+        if best is None or d < best:
+            best = d
+    return best
+
+
+def _extract_price_from_visible_text(page_text):
+    """Scan visible text for £ amounts. Context is checked on BOTH sides of the price
+    (old code only looked before, so '£450 per desk per month' was missed).
+    Skip vs office context is resolved by DISTANCE: '£450 per desk per month.
+    Meeting rooms from £60/hr' must keep the £450 even though 'meeting room'
+    appears inside its context window. Skip wins ties (so 'Virtual office £75
+    per month' is still dropped). Returns (office_prices, fallback_prices)."""
+    office, fallback = [], []
+    lines = page_text.replace('\n', ' ')
+    for m in re.finditer(r'[£$€]\s*([\d,]+(?:\.\d{1,2})?)', lines):
+        try:
+            val = int(round(float(m.group(1).replace(",", ""))))
+        except ValueError:
+            continue
+        if not (100 < val < 50000):
+            continue
+        before = lines[max(0, m.start() - 60):m.start()]
+        after = lines[m.end():m.end() + 60]
+        ctx = before + " " + after
+        skip_d = _nearest_ctx_distance(_SKIP_PRICE_CTX, before, after)
+        office_d = _nearest_ctx_distance(_OFFICE_PRICE_CTX, before, after)
+        if skip_d is not None and (office_d is None or skip_d <= office_d):
+            continue
+        # Derive per-desk when a desk/person count sits near the price
+        if _PER_DESK_INDICATOR_RE.search(ctx):
+            candidate = val
+        else:
+            dm = _DESK_COUNT_RE.search(before) or _DESK_COUNT_RE.search(after)
+            if dm:
+                desks = max(int(dm.group(1)), 1)
+                pd = val / desks
+                candidate = int(pd) if 50 < pd < 10000 else val
+            else:
+                candidate = val
+        if _OFFICE_PRICE_CTX.search(ctx):
+            office.append(candidate)
+        else:
+            fallback.append(candidate)
+    return office, fallback
+
+
+_BASELINE_AMENITIES = ("wifi", "power-backup", "lan", "charging")
+
+
+def _extract_centre_from_html(html, url):
+    """Parse a workspace detail page's HTML into a centre dict.
+    Extraction order matters: embedded JSON is read BEFORE scripts are decomposed."""
+    from urllib.parse import urljoin
     soup = BeautifulSoup(html, "lxml")
+
+    # ── Structured data FIRST (needs <script> tags intact) ───────────────────
+    jsonld_objs = _iter_jsonld_objects(soup)
+    embedded_blobs = _extract_embedded_json(soup)
+    mined_prices, mined_amenity_text = _mine_json_for_pricing_and_amenities(embedded_blobs)
+    jsonld_price_candidates = _jsonld_prices(jsonld_objs)
+    jsonld_amenity_text = _jsonld_amenity_text(jsonld_objs)
+    jsonld_addr = _jsonld_address(jsonld_objs)
+    attr_text = _collect_attribute_text(soup)
+    amenity_section = _amenity_section_text(soup)
+
+    # itemprop / og product price metas (also live outside visible text)
+    meta_prices = []
+    for meta in soup.find_all("meta"):
+        if (meta.get("itemprop") == "price" or
+                meta.get("property") in ("product:price:amount", "og:price:amount")):
+            pv = _parse_price(meta.get("content", ""))
+            if 50 < pv < 50000:
+                meta_prices.append(pv)
+
+    # ── Now safe to strip non-content tags for text work ─────────────────────
     for tag in soup(["script", "style", "noscript", "nav", "footer", "header"]):
         tag.decompose()
 
     # ── Name ─────────────────────────────────────────────────────────────────
-    _SEO_FILLER = re.compile(
-        r'\b(private|flexible|serviced|managed|coworking|office\s*space|workspace|'
-        r'for\s*rent|to\s*let|available|at\s+\w+|near\s+\w+|london)\b', re.I
-    )
-
-    _NAME_PREFIX_RE = re.compile(
-        r'^(workspaces?\s+in\s*|offices?\s+in\s*|spaces?\s+in\s*|'
-        r'coworking\s+in\s*|flexible\s+offices?\s+in\s*)', re.I
-    )
-
-    def _clean_name(raw):
-        # Strip " | …" or " - …" suffixes (site name after pipe/dash)
-        cleaned = re.split(r'\s*[|–—]\s*', raw)[0].strip()
-        # Strip "Workspaces in …" / "Offices in …" SEO prefixes
-        cleaned = _NAME_PREFIX_RE.sub('', cleaned).strip()
-        # If it still looks like an SEO title (lots of filler words), return empty
-        words = cleaned.split()
-        filler_count = sum(1 for w in words if _SEO_FILLER.search(w))
-        if filler_count >= 2 or len(cleaned) > 60:
-            return ""
-        return cleaned
-
     name = ""
-    # h1 is usually the most accurate space name on a detail page
     h1 = soup.find("h1")
     if h1:
-        name = _clean_name(h1.get_text(strip=True))
-    # og:title fallback
+        name = _clean_scraped_name(h1.get_text(strip=True))
     if not name:
         og_title = soup.find("meta", property="og:title")
         if og_title and og_title.get("content"):
-            name = _clean_name(og_title["content"].strip())
-    # <title> fallback
+            name = _clean_scraped_name(og_title["content"].strip())
     if not name:
         title_tag = soup.find("title")
         if title_tag:
-            name = _clean_name(title_tag.get_text(strip=True))
-    # Derive location from URL slug; append only if the name contains no location hint
+            name = _clean_scraped_name(title_tag.get_text(strip=True))
     slug = url.rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ").title()
     if not name:
         name = slug
     else:
-        # Only append slug if none of its words appear in the name already
         slug_words = [w for w in slug.lower().split() if len(w) > 3]
         already_there = any(w in name.lower() for w in slug_words)
         if slug and not already_there:
             name = f"{name} {slug}"
 
-    # ── Address ───────────────────────────────────────────────────────────────
-    address = ""
-    # JSON-LD structured data is the most reliable source
-    for script in soup.find_all("script", type="application/ld+json"):
-        try:
-            data = json.loads(script.string or "")
-            items = data if isinstance(data, list) else [data]
-            for item in items:
-                addr_obj = item.get("address", {})
-                if isinstance(addr_obj, dict):
-                    parts = [addr_obj.get("streetAddress",""), addr_obj.get("addressLocality",""),
-                             addr_obj.get("postalCode","")]
-                    candidate = ", ".join(p for p in parts if p)
-                    if candidate:
-                        address = candidate
-                        break
-                elif isinstance(addr_obj, str) and addr_obj:
-                    address = addr_obj
-                    break
-        except Exception:
-            pass
-        if address:
-            break
-
+    # ── Address ──────────────────────────────────────────────────────────────
+    address = jsonld_addr
     if not address:
-        # Look for <address> tags or elements with address-like classes/content
         for el in soup.find_all(["address"] + list(soup.find_all(attrs={"class": re.compile(r'address|location|postcode', re.I)}))):
             text = el.get_text(", ", strip=True)
             if re.search(r'\b([A-Z]{1,2}\d{1,2}[\s\d][A-Z]{2}|street|road|lane|avenue|place|square|EC|WC|SE|SW|N\d|E\d|W\d)\b', text, re.I):
                 address = text[:150]
                 break
-
     if not address:
-        # Scan all text nodes for UK postcode or street patterns
         page_text = soup.get_text(separator="\n", strip=True)
         for line in page_text.splitlines():
             line = line.strip()
@@ -2897,67 +3092,40 @@ def scrape_single_space(url, auth=None):
                 address = line
                 break
 
-    # ── Price ─────────────────────────────────────────────────────────────────
-    price = 0
+    # ── Price ────────────────────────────────────────────────────────────────
     page_text_full = soup.get_text(separator=" ", strip=True)
+    office_prices, fallback_prices = _extract_price_from_visible_text(page_text_full)
 
-    # Patterns that indicate a price is NOT for an office/desk (checked against BEFORE context)
-    _SKIP_PRICE_CTX = re.compile(
-        r'(hourly|per\s*hour|/\s*hr|hour\s*hire|meeting\s*room|event\s*space|'
-        r'virtual\s*office|virtual\s*address|fora\s*virtual|fora\s*roam|fora\s*owned|'
-        r'day\s*pass|hot\s*desk(?!\s*office)|flexi\s*desk|membership|'
-        r'per\s*day|daily|drop.?in|\broam\b|\bvirtual\b)', re.I
-    )
-    # Patterns that confirm a price IS for an office/desk
-    _OFFICE_PRICE_CTX = re.compile(
-        r'(office|desk|workspace|cowork|private\s*suite|average\s*monthly|per\s*month|'
-        r'pcm|monthly\s*price|from\s*£)', re.I
-    )
+    desk_keyed = [p for p, desky in mined_prices if desky]
+    other_mined = [p for p, desky in mined_prices if not desky]
 
-    # Only look at BEFORE context for each price — avoids bleed from adjacent price lines
-    office_prices = []
-    fallback_prices = []
-    lines = page_text_full.replace('\n', ' ')
-    for m in re.finditer(r'[£$€]\s*([\d,]+)', lines):
-        try:
-            val = int(m.group(1).replace(",", ""))
-        except ValueError:
-            continue
-        if not (100 < val < 50000):
-            continue
-        # Only look at immediate BEFORE context (50 chars) — avoids bleed from adjacent sentences
-        before = lines[max(0, m.start() - 50):m.start()]
-        if _SKIP_PRICE_CTX.search(before):
-            continue
-        if _OFFICE_PRICE_CTX.search(before):
-            office_prices.append(val)
-        else:
-            fallback_prices.append(val)
+    price = 0
+    # Preference order: explicit office/desk prices in visible text → JSON-LD offers →
+    # desk-keyed embedded JSON → price metas → other embedded JSON → visible fallback.
+    for candidates in (office_prices, jsonld_price_candidates, desk_keyed,
+                       meta_prices, other_mined, fallback_prices):
+        plausible = [c for c in candidates if 100 < c < 50000]
+        if plausible:
+            price = min(plausible)
+            break
 
-    if office_prices:
-        price = min(office_prices)
-    elif fallback_prices:
-        price = min(fallback_prices)
-
-    # ── Amenities ─────────────────────────────────────────────────────────────
-    amenities = list(detect_amenities_from_text(page_text_full))
-    # Always include baseline per onboarding instructions: wifi + power-backup + lan + charging
-    for base in ("wifi", "power-backup", "lan", "charging"):
+    # ── Amenities ────────────────────────────────────────────────────────────
+    amenity_source_text = " . ".join(filter(None, [
+        page_text_full, attr_text, amenity_section, jsonld_amenity_text, mined_amenity_text,
+    ]))
+    amenities = list(detect_amenities_from_text(amenity_source_text))
+    for base in _BASELINE_AMENITIES:
         if base not in amenities:
             amenities.insert(0, base)
-    # Return in approved order
-    amenities = [slug for slug, _ in APPROVED_AMENITIES if slug in set(amenities)]
+    amenities = [s for s, _ in APPROVED_AMENITIES if s in set(amenities)]
 
-    # ── Images ────────────────────────────────────────────────────────────────
+    # ── Images ───────────────────────────────────────────────────────────────
     image_urls = []
-    image_download_urls = []  # zip / gallery download links
-
-    # og:image first
+    image_download_urls = []
     og_img = soup.find("meta", property="og:image")
     if og_img and og_img.get("content", "").startswith("http"):
         image_urls.append(og_img["content"])
 
-    # Scan <a> tags for downloadable image archives or gallery links
     _DL_EXT = re.compile(r'\.(zip|tar\.gz|rar|7z)(\?|$)', re.I)
     _DL_TEXT = re.compile(r'download.*(image|photo|picture|gallery|media)|'
                           r'(image|photo|picture|gallery|media).*download', re.I)
@@ -2970,12 +3138,10 @@ def scrape_single_space(url, auth=None):
             if href not in image_download_urls:
                 image_download_urls.append(href)
 
-    # All <img> tags with a meaningful src
     for img in soup.find_all("img", src=True):
         src = img["src"]
         if not src.startswith("http"):
             src = urljoin(url, src)
-        # Skip tiny icons, logos, SVGs, tracking pixels
         try:
             w = int(img.get("width") or 0)
         except (ValueError, TypeError):
@@ -2984,9 +3150,7 @@ def scrape_single_space(url, auth=None):
             h = int(img.get("height") or 0)
         except (ValueError, TypeError):
             h = 0
-        if w and w < 100:
-            continue
-        if h and h < 100:
+        if (w and w < 100) or (h and h < 100):
             continue
         if any(x in src.lower() for x in [".svg", "logo", "icon", "pixel", "tracking", "1x1", "spacer"]):
             continue
@@ -2995,7 +3159,7 @@ def scrape_single_space(url, auth=None):
         if len(image_urls) >= 12:
             break
 
-    centre = {
+    return {
         "name": name,
         "address": address,
         "price": price,
@@ -3003,6 +3167,146 @@ def scrape_single_space(url, auth=None):
         "image_urls": image_urls,
         "image_download_urls": image_download_urls,
     }
+
+
+_SEO_FILLER = re.compile(
+    r'\b(private|flexible|serviced|managed|coworking|office\s*space|workspace|'
+    r'for\s*rent|to\s*let|available|at\s+\w+|near\s+\w+|london)\b', re.I
+)
+_NAME_PREFIX_RE = re.compile(
+    r'^(workspaces?\s+in\s*|offices?\s+in\s*|spaces?\s+in\s*|'
+    r'coworking\s+in\s*|flexible\s+offices?\s+in\s*)', re.I
+)
+
+
+def _clean_scraped_name(raw):
+    cleaned = re.split(r'\s*[|–—]\s*', raw)[0].strip()
+    cleaned = _NAME_PREFIX_RE.sub('', cleaned).strip()
+    words = cleaned.split()
+    filler_count = sum(1 for w in words if _SEO_FILLER.search(w))
+    if filler_count >= 2 or len(cleaned) > 60:
+        return ""
+    return cleaned
+
+
+def _looks_like_js_shell(html):
+    """Should we bother rendering with Playwright? Old heuristic required the literal
+    word 'react' + zero <img> tags, so SSR shells never triggered it and JS-only
+    price/amenity content was never rendered."""
+    if not html or len(html) < 2000:
+        return True
+    if "<body" in html and html.count("<img") == 0 and "react" in html.lower():
+        return True
+    if re.search(r'id=["\'](__next|___gatsby|__nuxt|root|app)["\']', html):
+        try:
+            visible = BeautifulSoup(html, "lxml").get_text(" ", strip=True)
+        except Exception:
+            visible = ""
+        if len(visible) < 600:
+            return True
+    return False
+
+
+def _render_with_playwright(url, auth, headers, wait_ms=2500):
+    """Render a page with Playwright. Returns HTML or None (never raises)."""
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx_opts = {"user_agent": headers["User-Agent"]}
+            if auth and auth.get("username"):
+                ctx_opts["http_credentials"] = {"username": auth["username"],
+                                               "password": auth.get("password", "")}
+            context = browser.new_context(**ctx_opts)
+            pw_page = context.new_page()
+            pw_page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            pw_page.wait_for_timeout(wait_ms)
+            # Trigger lazy content (pricing widgets, amenity tabs)
+            try:
+                pw_page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                pw_page.wait_for_timeout(800)
+            except Exception:
+                pass
+            html = pw_page.content()
+            browser.close()
+            return html
+    except Exception:
+        return None
+
+
+def _centre_is_thin(centre):
+    """True when scraping found neither a price nor any amenity beyond the baseline —
+    the signature of a JS-rendered page fetched without a browser."""
+    if not centre:
+        return True
+    no_price = not centre.get("price")
+    only_baseline = set(centre.get("amenities") or []) <= set(_BASELINE_AMENITIES)
+    return no_price and only_baseline
+
+
+def scrape_single_space(url, auth=None):
+    """
+    Scrape a single workspace detail page and return one centre dict.
+    Returns (centre_dict, error_string). centre_dict has
+    name/address/price/amenities/image_urls/image_download_urls.
+
+    Strategy:
+      1. Plain requests (fast). Structured data (JSON-LD, __NEXT_DATA__, embedded
+         JSON, meta prices) is extracted BEFORE scripts are stripped.
+      2. If the page looks like a JS shell — or parsing found no price and no
+         amenities beyond the baseline — render once with Playwright and re-extract,
+         keeping the richer result.
+    """
+    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
+    req_auth = (auth["username"], auth.get("password", "")) if auth and auth.get("username") else None
+    html = None
+
+    try:
+        r = requests.get(url, timeout=20, headers=headers, auth=req_auth)
+        if r.status_code == 401:
+            return None, "__needs_auth__"
+        if r.status_code == 200:
+            html = r.text
+    except Exception:
+        pass
+
+    if html and _is_login_page(html) and not auth:
+        return None, "__needs_auth__"
+
+    centre = None
+    if html and not _looks_like_js_shell(html):
+        try:
+            centre = _extract_centre_from_html(html, url)
+        except Exception:
+            centre = None
+
+    # Render with Playwright when the static fetch failed, looked like an app shell,
+    # or produced a thin result (no price, baseline-only amenities).
+    if html is None or _looks_like_js_shell(html) or _centre_is_thin(centre):
+        rendered = _render_with_playwright(url, auth, headers)
+        if rendered:
+            if _is_login_page(rendered) and not auth:
+                return None, "__needs_auth__"
+            try:
+                rendered_centre = _extract_centre_from_html(rendered, url)
+            except Exception:
+                rendered_centre = None
+            if rendered_centre:
+                if centre is None or _centre_is_thin(centre) and not _centre_is_thin(rendered_centre):
+                    centre = rendered_centre
+                elif centre is not None:
+                    # Merge: take whichever side has data for each field
+                    if not centre.get("price") and rendered_centre.get("price"):
+                        centre["price"] = rendered_centre["price"]
+                    if len(rendered_centre.get("amenities") or []) > len(centre.get("amenities") or []):
+                        centre["amenities"] = rendered_centre["amenities"]
+                    if not centre.get("address") and rendered_centre.get("address"):
+                        centre["address"] = rendered_centre["address"]
+                    if len(rendered_centre.get("image_urls") or []) > len(centre.get("image_urls") or []):
+                        centre["image_urls"] = rendered_centre["image_urls"]
+
+    if centre is None:
+        return None, "Could not fetch page"
     return centre, None
 
 
@@ -3087,6 +3391,10 @@ def _looks_like_location(name):
 def _deep_scrape(soup, base_url, headers):
     from urllib.parse import urljoin
 
+    # Capture structured data BEFORE stripping <script> tags — previously JSON-LD
+    # was read after decompose, so it never found anything.
+    jsonld_objs = _iter_jsonld_objects(soup)
+
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
 
@@ -3149,29 +3457,25 @@ def _deep_scrape(soup, base_url, headers):
         for name in best:
             add_centre(name)
 
-    # PRIORITY 2: Structured data (JSON-LD)
-    for script in soup.find_all("script", type="application/ld+json"):
+    # PRIORITY 2: Structured data (JSON-LD) — uses objects captured before decompose
+    for item in jsonld_objs:
         try:
-            data = json.loads(script.string or "")
-            if isinstance(data, list):
-                items = data
-            else:
-                items = [data]
-            for item in items:
-                if item.get("@type") in ("LocalBusiness", "OfficeBuilding", "Place", "Organization"):
-                    name = item.get("name", "")
-                    addr_obj = item.get("address", {})
-                    addr = " ".join(filter(None, [
-                        addr_obj.get("streetAddress",""),
-                        addr_obj.get("addressLocality",""),
-                        addr_obj.get("postalCode","")
-                    ])) if isinstance(addr_obj, dict) else str(addr_obj)
-                    add_centre(name, addr)
-                if item.get("@type") == "ItemList":
-                    for el in item.get("itemListElement", []):
-                        n = el.get("name") or (el.get("item") or {}).get("name", "")
-                        if n and not _is_office_type_name(n):
-                            add_centre(n)
+            if item.get("@type") in ("LocalBusiness", "OfficeBuilding", "Place", "Organization"):
+                name = item.get("name", "")
+                addr_obj = item.get("address", {})
+                addr = " ".join(filter(None, [
+                    addr_obj.get("streetAddress",""),
+                    addr_obj.get("addressLocality",""),
+                    addr_obj.get("postalCode","")
+                ])) if isinstance(addr_obj, dict) else str(addr_obj)
+                add_centre(name, addr)
+            if item.get("@type") == "ItemList":
+                for el in item.get("itemListElement", []):
+                    if not isinstance(el, dict):
+                        continue
+                    n = el.get("name") or (el.get("item") or {}).get("name", "")
+                    if n and not _is_office_type_name(n):
+                        add_centre(n)
         except Exception:
             pass
 
